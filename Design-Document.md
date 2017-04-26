@@ -8,6 +8,8 @@
     2.
 * Routing Table
 	* Subdivided in buckets
+        * K - Bucket
+          * K system wide, constant. List contains k nodes for a particular bit.
  * Node Data
 	* ID
 	* IP
