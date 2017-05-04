@@ -1,83 +1,98 @@
 ## XXX DHT; v0
 
-This is an oversimplified version of kad/mainline DHTs.
+This is an oversimplified version of a kademlia/mainline DHT.
 
 For at least the v0 of our DHT we only care about storing and retrieving information about other DHT clients/servers; which we will call Peers.
 
-Mainline separates Nodes from Peers as one is the DHT client/server and the other is a BitTorrent provider.  
+Mainline separates peers from Peers as one is the DHT client/server and the other is a BitTorrent provider.  
 We do not care about anything more than the DHT clients/servers for now, so this should simplify things a bit.
 
-*@geoah: Kademlia mentions both nodes and peers without ever defining them properly, so my assumption on their differences might be wrong.*
+## Terminology
 
-### Terminology
+* `peer` - A participating client/server in the DHT network.
+* `k-buckets` - The routing table keeps a list of known GOOD peers.
+* `alpha` - A small number representing the degree of parallelism in network calls, usually 3.
+* `B` - The size in bits of the keys used to identify peers; in Kademlia this is 160, the length of a SHA1 digest.
+* `k` - The maximum number of contacts stored in a bucket; this is 20 in kademlia and 8 in mainline.
+* `tRefresh` - The time after which an otherwise unaccessed bucket must be refreshed; 3600s in Kademlia.
+* `refresh` - The process of getting fresh peers into unaccessed buckets.
 
-* `Peer` - A participating client/server in the DHT network.
-* `Routing table` - The routing table keeps a list of known GOOD peers. A peer is considered good if it's been able to respond to one of our queries within the last 15 minutes. A peer is also good if it has queried us within the last 15 minutes. After 15 minutes of inactivity, the peer becomes questionable. If a peer fails to respond several queries in a row it becomes bad, and it's out of the routing table.
-* `Persistent` - A peer that is not being counted towards the bucket size. It will never be removed from the routing table even it it becomes bigger than k.
+## Peer
 
-### Protocol
+Each peer has an ID, for the purpose of this document we assume that the each ID is unique in the network.
 
-* `PING` - Verify that a peer is still alive.
-* `GET_PEER` - The recipient of the request will return the k peers in his own buckets that are the closest ones to the requested ID.
+Kademlia uses 160-bit identifiers (SHA1) for peer IDs, we could explore the possibility of moving to some form of multihash at some point if we decide that this DHT does not have to be compatible with Kad.
 
-Each message includes a random value from the initiator. This ensures that when the response is received it corresponds to the request previously sent.
+### XOR Metric & Distance Calculation
 
-Both Kademlia and Mailine use RPCs for this, but we should be able to use send-and-forget messages as we don't care about getting responses synchronously.
+Kademlia's operations are based upon the use of exclusive OR, XOR, as a metric. The distance between any two IDs x and y is defined as
+
+    distance(x, y) = x XOR y
+
+### The K-Bucket List (Routing Table)
+
+A Kademlia peer organizes its contacts (other peers known to it) in buckets which hold a maximum of k peers. These are known as k-buckets.
+
+The buckets are organized by the distance between the peer and the contacts in the bucket. Specifically, for bucket j, where 0 <= j < k, we are guaranteed that
+
+      2^j <= distance(peer, contact) < 2^(j+1)
+
+Given the very large address space, this means that bucket zero has only one possible member, the key which differs from the peerID only in the high order bit, and for all practical purposes is never populated, except perhaps in testing. On other hand, if peerIDs are evenly distributed, it is very likely that half of all peers will lie in the range of bucket B-1 = 159.
+
+Within buckets contacts are sorted by the time of the most recent communication, with those which have most recently communicated at the end of the list and those which have least recently communicated at the front, regardless of whether the peer or the contact initiated the sequence of messages.
+
+Whenever a peer receives a communication from another, it updates the corresponding bucket. If the contact already exists, it is moved to the end of the bucket. Otherwise, if the bucket is not full, the new contact is added at the end. If the bucket is full, the peer pings the contact at the head of the bucket's list. If that least recently seen contact fails to respond in an (unspecified) reasonable time, it is dropped from the list, and the new contact is added at the tail. Otherwise the new contact is ignored for bucket updating purposes.
+
+## Protocol
 
 ### Data structures
 
-This is the minimum requirements for v0:
+This is the minimum requirements for the peer structure:
 
 * `Peer`
   * `ID` - Unique identifier for the Peer.
   * `Addresses` - Should provide one or more addresses by which to contact the peer.
 
-# Current state of things
+## Messaging
 
-## Kademlia DHT
+Protocol design is up for debate at this point.  
 
-### Terminology
+* `PING` - Verify that a peer is still alive.  
+  The recipient of the PING must update the bucket corresponding to the sender; and, if there is a reply, the sender must update the bucket appropriate to the recipient.  
+* `FIND_PEER` - The recipient of the request will return the k peers in his own buckets that are the closest ones to the requested ID.
 
-* `Node` - A participating client/server in the DHT network.
-* `Pair`/`KV` - DHTs store data in the form of key-value pairs. The key is an identifier to find the value on the Kademlia network and the value is the actual data that needs to be stored on the DHT.
-* `Lookup` - Lookup is the procedure to find a value for a given key.
+Each message includes a random value from the initiator (of length B in kad) which the recipient must include in their response.  
+This ensures that when the response is received it corresponds to the request previously sent.
 
-### Protocol
+## Joining the Network
 
-* `PING` - Verify that a node is still alive.
-* `STORE` - Store a (key, value) pair in one node.
-* `FIND_NODE` - The recipient of the request will return the k nodes in his own buckets that are the closest ones to the requested key.
-* `FIND_VALUE` - Same as `FIND_NODE`, but if the recipient of the request has the requested key in its store, it will return the corresponding value.
+A peer joins the network as follows:
 
-Each RPC message includes a random value from the initiator. This ensures that when the response is received it corresponds to the request previously sent.
+* It inserts the value of some known (bootstrap) peer `A` into the appropriate bucket as its first contact.
+* It does a `FIND_PEER` for their peer ID.
+* It refreshes all buckets.
 
-### XOR Metric & Distance Calculation
+### Peer lookup (`FIND_PEER`)
 
-Each node has a 160-bit Node ID and the key of every data are also 160-bit identifiers. In order to decide which node a KV pair should be stored at, given two 160-bit identifiers, x and y, we define the distance between them as their bitwise exclusive or (XOR) interpreted as an integer d(x, y) = x XOR y. For example, the distance between 0011 and 1001 would be: 0011 XOR 1001 = 1010. 1010 is 10 when interpreted as an integer therefore the distance between these nodes is 10.
+The lookup begins by creating a shortlist of an alpha number of contacts closest to the ID being searched for. Resulting contacts can be from one or more k-buckets. The contact closest to the target peer, `closestPeer`, is noted.
 
-Kademlia uses 160-bit identifiers (most likely SHA1), we could explore the possibility of moving to some form of multihash at some point if we decide that this DHT does not have to be compatible with Kad.
+The peer then sends parallel, asynchronous `FIND_PEER` requests to the alpha contacts in the shortlist. Each contact, if it is live, should normally return k peers. If any of the alpha contacts fails to reply, it is removed from the shortlist.
 
-## Mainline DHT
+The peer then fills the shortlist with contacts from the replies received. These should be the ones that are those closest to the target. From the shortlist it selects another alpha contacts filtering out the ones that have already been contacted. Once again a `FIND_PEER` is sent to each in parallel.
 
-### Terminology
+Each such parallel search updates `closestPeer`, the closest peer seen so far.
 
-* `Peer` - A client/server listening on a TCP port that implements the BitTorrent protocol.
-* `Node` - A client/server listening on a UDP port implementing the DHT protocol.
-* The DHT is composed of nodes, and stores the location of peers.
-* `Routing table` - The routing table keeps a list of known GOOD nodes. A node is considered good if it's been able to respond to one of our queries within the last 15 minutes. A node is also good if it has queried us within the last 15 minutes. After 15 minutes of inactivity, the node becomes questionable. If a node fails to respond several queries in a row it becomes bad, and it's out of the routing table.
+The sequence of parallel lookups is continued until either no peer in the sets returned is closer than the closest peer already seen or the initiating peer has accumulated k probed and known to be active contacts.
 
-### Protocol
+If a cycle doesn't find a closer peer, if closestPeer is unchanged, then the initiating peer sends a FIND_PEER to each of the k closest peers that it has not already queried.
 
-* `PING` - Verify that a node is still alive.
-* `FIND_NODE` - The recipient of the request will return the k nodes in his own buckets that are the closest ones to the requested key.
-* `GET_PEERS` - Given a torrent's infohash, find the associated peers. Remember `Node` != `Peer`.
-* `ANNOUNCE_PEER` - If you have the torrent and you're about to join the swarm.
-* `PUT` - Part of the DHT Storage Extention: allows storing arbitrary key-value pairs; similar to `ANNOUNCE_PEER`.
-* `GET` - Part of the DHT Storage Extention: allows retrieving arbitrary key-value pairs; similar to `GET_PEERS`.
+At the end of this process, the peer will have accumulated a set of k active contacts.
 
-Each RPC message includes a random value from the initiator. This ensures that when the response is received it corresponds to the request previously sent.
+### Refresh
 
-# Literature
+K-buckets should be generally kept fresh by normal traffic. To cases where there are no lookups (in our case in low traffic networks), each peer refreshes all buckets to which it has not performed a peer lookup in the past `tRefresh`. Refreshing a bucket is done by creating a synthetic ID in the bucket's range and then performing a `FIND_PEER` for that ID.
+
+## Literature
 
 * [Kademlia: A Peer-to-peer Information System Based on the XOR Metric](https://pdos.csail.mit.edu/~petar/papers/maymounkov-kademlia-lncs.pdf)
 * [Chord: A Scalable Peer-to-peer Lookup Protocol for Internet Applications](https://pdos.csail.mit.edu/papers/ton:chord/paper-ton.pdf)
